@@ -3,7 +3,6 @@ package repo
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -84,18 +83,63 @@ func (r Releases) list(ctx context.Context, query string, args ...any) ([]Releas
 	return releases, rows.Err()
 }
 
-// SetStatus transitions a release, enforcing the allowed lifecycle states in
-// the WHERE clause; returns ErrNotFound when the transition does not apply.
-func (r Releases) SetStatus(ctx context.Context, releaseID int64, from []string, to string) error {
-	var publishedAt *time.Time
-	if to == "published" {
-		now := time.Now().UTC()
-		publishedAt = &now
+var (
+	ErrNotDraft         = errors.New("release is not a draft")
+	ErrNoArtifacts      = errors.New("release has no ready artifacts")
+	ErrPendingArtifacts = errors.New("finish pending artifact uploads before publishing")
+)
+
+// 所有草稿内容的写入按相同顺序先锁发布记录，然后再动产物。
+// PostgreSQL 在 READ COMMITTED 下等待锁后重查行；后续查询使用新的语句快照。
+func lockDraft(ctx context.Context, tx pgx.Tx, releaseID int64) error {
+	var status string
+	err := tx.QueryRow(ctx, `SELECT status FROM releases WHERE id=$1 FOR UPDATE`, releaseID).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
 	}
-	tag, err := r.DB.Exec(ctx,
-		`UPDATE releases SET status = $2, published_at = COALESCE($3, published_at)
-		 WHERE id = $1 AND status = ANY($4)`,
-		releaseID, to, publishedAt, from)
+	if err != nil {
+		return err
+	}
+	if status != "draft" {
+		return ErrNotDraft
+	}
+	return nil
+}
+
+func (r Releases) Publish(ctx context.Context, releaseID int64) (*Release, error) {
+	tx, err := r.DB.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+	if err := lockDraft(ctx, tx, releaseID); err != nil {
+		return nil, err
+	}
+	var ready, pending bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM artifacts WHERE release_id=$1 AND status='ready'),
+		EXISTS(SELECT 1 FROM artifacts WHERE release_id=$1 AND status='pending')`, releaseID).Scan(&ready, &pending); err != nil {
+		return nil, err
+	}
+	if !ready {
+		return nil, ErrNoArtifacts
+	}
+	if pending {
+		return nil, ErrPendingArtifacts
+	}
+	rel, err := scanRelease(tx.QueryRow(ctx, `UPDATE releases SET status='published',published_at=clock_timestamp()
+		WHERE id=$1 RETURNING `+releaseCols, releaseID))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return rel, nil
+}
+
+// Revoke can only remove a previously distributed release.
+func (r Releases) Revoke(ctx context.Context, releaseID int64) error {
+	tag, err := r.DB.Exec(ctx, `UPDATE releases SET status='revoked' WHERE id=$1 AND status IN ('published','deprecated')`, releaseID)
 	if err != nil {
 		return err
 	}

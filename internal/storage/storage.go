@@ -24,6 +24,9 @@ type Storage interface {
 	// Stat returns the stored object's size, or ErrNotFound.
 	Stat(ctx context.Context, key string) (int64, error)
 	Delete(ctx context.Context, key string) error
+	// Snapshot copies one committed upload to a fresh, never-presigned destination,
+	// and opens the private bytes for integrity checking. Caller owns the reader.
+	Snapshot(ctx context.Context, source, destination string) (io.ReadCloser, error)
 	// Put writes an object directly from the server (no presigning).
 	Put(ctx context.Context, key string, body io.Reader, size int64) error
 }

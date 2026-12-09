@@ -37,6 +37,7 @@ type Client struct {
 	queuedBytes atomic.Int64
 	sendMu      sync.Mutex
 	closed      bool
+	closeDone   chan struct{} // real WebSocket sessions wait for the socket teardown
 }
 
 // allowMessage bounds per-connection fanout work (60/s with a 120-message burst).
@@ -123,6 +124,7 @@ func (c *Client) close(code int, reason string) {
 		return
 	}
 	go func() {
+		defer close(c.closeDone)
 		_ = c.conn.WriteControl(websocket.CloseMessage,
 			websocket.FormatCloseMessage(code, reason), time.Now().Add(writeWait))
 		_ = c.conn.Close()
@@ -163,13 +165,13 @@ func (c *Client) writePump() {
 			err := c.conn.WriteMessage(websocket.TextMessage, payload)
 			c.releaseQueued(payload) // Include in-flight writes in the byte budget.
 			if err != nil {
-				c.close(websocket.CloseAbnormalClosure, "write failed")
+				c.close(websocket.CloseInternalServerErr, "write failed")
 				return
 			}
 		case <-ticker.C:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				c.close(websocket.CloseAbnormalClosure, "ping failed")
+				c.close(websocket.CloseInternalServerErr, "ping failed")
 				return
 			}
 		}

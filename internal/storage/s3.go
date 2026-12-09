@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/url"
+	"strconv"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -51,7 +52,7 @@ func (s *S3) Stat(ctx context.Context, key string) (int64, error) {
 	info, err := s.client.StatObject(ctx, s.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
 		var resp minio.ErrorResponse
-		if errors.As(err, &resp) && resp.Code == "NoSuchKey" {
+		if errors.As(err, &resp) && (resp.Code == "NoSuchKey" || resp.Code == "NotFound") {
 			return 0, ErrNotFound
 		}
 		return 0, err
@@ -66,6 +67,36 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 func (s *S3) Put(ctx context.Context, key string, body io.Reader, size int64) error {
 	_, err := s.client.PutObject(ctx, s.bucket, key, body, size, minio.PutObjectOptions{})
 	return err
+}
+
+func (s *S3) Snapshot(ctx context.Context, source, destination string) (io.ReadCloser, error) {
+	// 用调用方上下文读取元数据，不走 ComposeObject 的后台 Stat。普通对象
+	// 在存储端复制；超过单次 CopyObject 限制时才走有界内存的分片转存。
+	info, err := s.client.StatObject(ctx, s.bucket, source, minio.StatObjectOptions{})
+	if err == nil && info.Size <= 5<<30 {
+		_, err = s.client.CopyObject(ctx, minio.CopyDestOptions{Bucket: s.bucket, Object: destination},
+			minio.CopySrcOptions{Bucket: s.bucket, Object: source, MatchETag: strconv.Quote(info.ETag)})
+	} else if err == nil {
+		var input *minio.Object
+		opts := minio.GetObjectOptions{}
+		if err = opts.SetMatchETag(info.ETag); err == nil {
+			input, err = s.client.GetObject(ctx, s.bucket, source, opts)
+			if err == nil {
+				_, err = s.client.PutObject(ctx, s.bucket, destination, input, info.Size, minio.PutObjectOptions{NumThreads: 1})
+				closeErr := input.Close()
+				if err == nil {
+					err = closeErr
+				}
+			}
+		}
+	}
+	if err != nil {
+		if resp := minio.ToErrorResponse(err); resp.Code == "NoSuchKey" || resp.Code == "NotFound" {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return s.client.GetObject(ctx, s.bucket, destination, minio.GetObjectOptions{})
 }
 
 // EnsureBucket creates the bucket if it does not exist yet (handy for MinIO

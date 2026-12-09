@@ -19,21 +19,28 @@ var ValidArchs = map[string]bool{"amd64": true, "arm64": true, "any": true}
 
 // pickRelease selects the release an update-checking client should receive.
 // releases must contain only published releases of one game+channel; they are
-// sorted newest-first by semver before selection. A partially rolled-out
+// examined once without mutating their order. A partially rolled-out
 // release only applies to clients whose device hash falls inside the
 // percentage; everyone else falls through to the next fully rolled-out one.
 func pickRelease(releases []repo.Release, deviceID string) *repo.Release {
-	sortBySemverDesc(releases)
+	var best *repo.Release
+	var version *semver.Version
 	for i := range releases {
 		r := &releases[i]
-		if r.RolloutPercent >= 100 {
-			return r
+		if r.RolloutPercent < 100 && (r.RolloutPercent <= 0 || deviceID == "" || rolloutBucket(deviceID, r.ID) >= r.RolloutPercent) {
+			continue
 		}
-		if deviceID != "" && rolloutBucket(deviceID, r.ID) < r.RolloutPercent {
-			return r
+		candidate, err := semver.NewVersion(r.Version)
+		if err != nil {
+			continue
+		}
+		// 只需要最大版本，无须排序。构建元数据不影响 SemVer 优先级；
+		// 用 ID 打破平局，选择不再取决于数据库扫描顺序。
+		if best == nil || candidate.GreaterThan(version) || (candidate.Equal(version) && r.ID > best.ID) {
+			best, version = r, candidate
 		}
 	}
-	return nil
+	return best
 }
 
 // isNewer reports whether candidate is a strictly newer semver than current.
@@ -116,22 +123,4 @@ func rolloutBucket(deviceID string, releaseID int64) int {
 	}
 	h.Write(buf[:])
 	return int(h.Sum32() % 100)
-}
-
-func sortBySemverDesc(releases []repo.Release) {
-	// Insertion sort: release lists per channel are short.
-	for i := 1; i < len(releases); i++ {
-		for j := i; j > 0 && semverLess(releases[j-1].Version, releases[j].Version); j-- {
-			releases[j-1], releases[j] = releases[j], releases[j-1]
-		}
-	}
-}
-
-func semverLess(a, b string) bool {
-	av, errA := semver.NewVersion(a)
-	bv, errB := semver.NewVersion(b)
-	if errA != nil || errB != nil {
-		return a < b
-	}
-	return av.LessThan(bv)
 }

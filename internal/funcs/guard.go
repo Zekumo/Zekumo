@@ -1,6 +1,7 @@
 package funcs
 
 import (
+	"context"
 	"errors"
 	"runtime"
 	"sync"
@@ -30,9 +31,9 @@ type guard struct {
 	sem       chan struct{}
 	heapLimit uint64
 
-	mu     sync.Mutex
-	active map[*goja.Runtime]struct{}
-	poller bool
+	mu       sync.Mutex
+	active   map[*goja.Runtime]struct{}
+	stopPoll chan struct{}
 }
 
 func newGuard(heapLimitBytes uint64) *guard {
@@ -44,12 +45,22 @@ func newGuard(heapLimitBytes uint64) *guard {
 }
 
 // acquire takes an execution slot, waiting briefly before giving up.
-func (g *guard) acquire() error {
+func (g *guard) acquire(ctx context.Context) error {
+	// 已取消的调用不占槽位；等待期间取消也不能再执行脚本。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	timer := time.NewTimer(acquireWait)
 	defer timer.Stop()
 	select {
 	case g.sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			g.release()
+			return err
+		}
 		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	case <-timer.C:
 		return ErrBusy
 	}
@@ -62,25 +73,34 @@ func (g *guard) release() { <-g.sem }
 func (g *guard) watch(vm *goja.Runtime) func() {
 	g.mu.Lock()
 	g.active[vm] = struct{}{}
-	if !g.poller {
-		g.poller = true
-		go g.pollHeap()
+	if g.stopPoll == nil {
+		g.stopPoll = make(chan struct{})
+		go g.pollHeap(g.stopPoll)
 	}
 	g.mu.Unlock()
 	return func() {
 		g.mu.Lock()
 		delete(g.active, vm)
+		// 最后一个 VM 退出即唤醒轮询器；再次调用会创建独立的一代。
+		if len(g.active) == 0 && g.stopPoll != nil {
+			close(g.stopPoll)
+			g.stopPoll = nil
+		}
 		g.mu.Unlock()
 	}
 }
 
-func (g *guard) pollHeap() {
+func (g *guard) pollHeap(stop chan struct{}) {
 	ticker := time.NewTicker(heapPollEvery)
 	defer ticker.Stop()
-	for range ticker.C {
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+		}
 		g.mu.Lock()
-		if len(g.active) == 0 {
-			g.poller = false
+		if g.stopPoll != stop {
 			g.mu.Unlock()
 			return
 		}
@@ -88,7 +108,7 @@ func (g *guard) pollHeap() {
 		runtime.ReadMemStats(&stats)
 		if stats.HeapAlloc > g.heapLimit {
 			for vm := range g.active {
-				vm.Interrupt("memory limit exceeded")
+				vm.Interrupt(errHeapLimit)
 			}
 		}
 		g.mu.Unlock()

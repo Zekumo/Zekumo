@@ -5,6 +5,7 @@ package realtime
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -26,8 +27,9 @@ import (
 )
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
+	HandshakeTimeout: 5 * time.Second,
+	ReadBufferSize:   4096,
+	WriteBufferSize:  4096,
 	// Mini-game clients (WeChat webviews, itch embeds) come from arbitrary origins.
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
@@ -109,13 +111,17 @@ type gameSpace struct {
 type Hub struct {
 	queuedBytes atomic.Int64 // queued and in-flight outbound payload bytes across all clients
 	mu          sync.Mutex
+	stopping    bool
+	stopOnce    sync.Once
+	sessions    sync.WaitGroup
+	drained     chan struct{}
 	games       map[string]*gameSpace
 	Chat        *chat.Service
 	Issuer      *auth.TokenIssuer
 }
 
 func NewHub(chatSvc *chat.Service, issuer *auth.TokenIssuer) *Hub {
-	return &Hub{games: map[string]*gameSpace{}, Chat: chatSvc, Issuer: issuer}
+	return &Hub{drained: make(chan struct{}), games: map[string]*gameSpace{}, Chat: chatSvc, Issuer: issuer}
 }
 
 func (h *Hub) space(gameID string) *gameSpace {
@@ -161,12 +167,20 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.mu.Lock()
+	if h.stopping {
+		h.mu.Unlock()
+		httpx.Error(w, http.StatusServiceUnavailable, "shutting_down", "realtime gateway is stopping")
+		return
+	}
 	if !h.reserveConnectionLocked(claims.GameID) {
 		h.mu.Unlock()
 		httpx.Error(w, http.StatusServiceUnavailable, "realtime_capacity", "realtime capacity reached")
 		return
 	}
+	// 先登记升级，再释放锁；停止时不会漏掉尚未完成握手的请求。
+	h.sessions.Add(1)
 	h.mu.Unlock()
+	defer h.sessions.Done()
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		h.mu.Lock()
@@ -176,17 +190,25 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		return // Upgrade already wrote the HTTP response.
 	}
 	client := &Client{
-		hub:      h,
-		conn:     conn,
-		send:     make(chan []byte, 256),
-		playerID: claims.Subject,
-		gameID:   claims.GameID,
-		nickname: claims.Nickname,
-		subs:     map[string]struct{}{},
+		hub:       h,
+		conn:      conn,
+		send:      make(chan []byte, 256),
+		playerID:  claims.Subject,
+		gameID:    claims.GameID,
+		nickname:  claims.Nickname,
+		subs:      map[string]struct{}{},
+		closeDone: make(chan struct{}),
 	}
 
 	h.mu.Lock()
 	g := h.space(client.gameID)
+	if h.stopping {
+		g.pending--
+		h.pruneSpaceLocked(client.gameID)
+		h.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
 	if old, ok := g.clients[client.playerID]; ok {
 		h.removeClientLocked(old) // one live connection per player
 		old.close(websocket.ClosePolicyViolation, "replaced by a new connection")
@@ -199,8 +221,45 @@ func (h *Hub) ServeWS(w http.ResponseWriter, r *http.Request) {
 		"player_id": client.playerID,
 		"nickname":  client.nickname,
 	}))
-	go client.writePump()
-	go client.readPump()
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		client.writePump()
+	}()
+	client.readPump()
+	// 此时 socket 已发起关闭。两个泵和关闭回调都退出才归还本次会话。
+	<-writeDone
+	<-client.closeDone
+}
+
+// Shutdown 停止接受升级，关闭所有已接管的 WebSocket，并等待握手、读写与关闭协程退出。
+// net/http 的 Shutdown 不会替调用方关闭 hijack 出去的连接。重复调用等待同一个结果。
+func (h *Hub) Shutdown(ctx context.Context) error {
+	drained := h.beginShutdown()
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (h *Hub) beginShutdown() <-chan struct{} {
+	h.stopOnce.Do(func() {
+		h.mu.Lock()
+		h.stopping = true
+		for _, g := range h.games {
+			for _, c := range g.clients {
+				c.close(websocket.CloseGoingAway, "server shutting down")
+			}
+		}
+		h.mu.Unlock()
+		go func() {
+			h.sessions.Wait()
+			close(h.drained)
+		}()
+	})
+	return h.drained
 }
 
 // Reservations bound concurrent upgrades as well as established connections.
@@ -485,7 +544,7 @@ func (h *Hub) handleChatSub(c *Client, data json.RawMessage, sub bool) {
 	}
 	g := h.space(c.gameID)
 	if sub {
-		if len(c.subs) >= 32 {
+		if _, exists := c.subs[req.Channel]; !exists && len(c.subs) >= 32 {
 			c.sendError("too_many_channels", "at most 32 channel subscriptions")
 			return
 		}
@@ -541,7 +600,7 @@ func (h *Hub) dispatch(c *Client, env Envelope) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	g := h.games[c.gameID]
-	if g == nil || g.clients[c.playerID] != c {
+	if h.stopping || g == nil || g.clients[c.playerID] != c {
 		return
 	}
 	if !c.allowMessage(time.Now()) {

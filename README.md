@@ -598,13 +598,17 @@ DELETE /admin/api/games/{id}/releases/{version}          删除草稿
 POST   /admin/api/games/{id}/releases/{version}/artifacts    {"platform","arch"?,"filename","size","sha256"}
                                                          → {"artifact","upload_url"} 拿预签名地址直传文件
 POST   .../artifacts/{aid}/complete                      直传完成后确认(平台校验对象与大小)
-POST   /admin/api/games/{id}/releases/{version}/publish  发布(需至少一个就绪产物)
+POST   /admin/api/games/{id}/releases/{version}/publish  发布(至少一个产物，且所有已登记产物都须就绪)
 POST   /admin/api/games/{id}/releases/{version}/rollout  {"percent": 0-100} 灰度放量
 POST   /admin/api/games/{id}/releases/{version}/revoke   紧急下架(客户端回退旧版)
 ```
 
 控制台「版本更新」页覆盖同样的流程:创建版本 → 选文件上传(浏览器本地算
 SHA-256 后直传存储)→ 发布 / 灰度 / 下架。
+
+同一草稿的相同平台/架构再次登记会返回**新的产物 ID 和上传 URL**。客户端须用最新 ID 完成上传。完成接口在私有快照上校验实际大小与 SHA-256；同一 ID 重复完成可重试，旧 PUT 不会改写已发布快照。存在未完成的其他平台时发布返回 `409 pending_artifacts`。
+
+替换或删除产物时，旧对象的回收记录与数据库变更在同一事务提交。服务每分钟分批处理已过一天宽限期的记录，删除失败会重试。保留本机数据目录和数据库的一致备份；每个进程最多同时封存两个产物，忙时返回带 `Retry-After` 的 `503 artifact_busy`。S3 需允许服务账号读、写、复制和删除相应对象。S3 在封存时会读取快照验证摘要；大文件会增加读取流量和完成延迟。启用了 S3 版本控制的桶请为旧版本配置自己的保留/过期策略。
 
 ## 数据库迁移
 

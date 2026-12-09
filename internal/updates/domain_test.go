@@ -113,3 +113,35 @@ func TestPickArtifact(t *testing.T) {
 		t.Errorf("pending artifact must be skipped, got %+v", got)
 	}
 }
+
+func TestReleaseSelectionDoesNotMutateOrSelectMalformedVersion(t *testing.T) {
+	a := []repo.Release{published(1, "1.0.0+a", 100), published(2, "not-a-version", 100), published(3, "1.0.0+b", 100), published(4, "2.0.0", 0)}
+	got := pickRelease(a, "")
+	if got == nil || got.ID != 3 || a[0].ID != 1 || a[1].ID != 2 {
+		t.Fatalf("result %v input %v", got, a)
+	}
+}
+
+func TestSnapshotWorkIsBoundedAndReleased(t *testing.T) {
+	h := new(Handler)
+	held := make([]func(), 0, maxConcurrentSeals)
+	for i := 0; i < maxConcurrentSeals; i++ {
+		r, ok := h.trySeal()
+		if !ok {
+			t.Fatal("slot limit too low")
+		}
+		held = append(held, r)
+	}
+	if _, ok := h.trySeal(); ok {
+		t.Fatal("snapshot admitted above its work budget")
+	}
+	held[0]()
+	r, ok := h.trySeal()
+	if !ok {
+		t.Fatal("released capacity did not return")
+	}
+	r()
+	for _, release := range held[1:] {
+		release()
+	}
+}

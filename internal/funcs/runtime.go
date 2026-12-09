@@ -47,6 +47,12 @@ type Runtime struct {
 // interrupted.
 var HeapLimitBytes uint64 = 512 << 20
 
+var (
+	errInvocationTimeout = errors.New("script exceeded the 10s time limit")
+	errInvocationScope   = errors.New("cloud function does not belong to invocation game")
+	errHeapLimit         = errors.New("script exceeded the shared heap limit")
+)
+
 func (rt *Runtime) limits() *guard {
 	rt.guardOnce.Do(func() { rt.guard = newGuard(HeapLimitBytes) })
 	return rt.guard
@@ -54,10 +60,10 @@ func (rt *Runtime) limits() *guard {
 
 // Request is what the script sees as the global `request`.
 type Request struct {
-	Method string         `json:"method"`
-	Body   any            `json:"body"`
+	Method string            `json:"method"`
+	Body   any               `json:"body"`
 	Query  map[string]string `json:"query"`
-	Player any            `json:"player"` // {id, nickname} or nil
+	Player any               `json:"player"` // {id, nickname} or nil
 }
 
 type Result struct {
@@ -68,8 +74,12 @@ type Result struct {
 // Execute runs one cloud function invocation. Script errors come back as
 // error; the value of the script's final expression becomes Result.Result.
 func (rt *Runtime) Execute(ctx context.Context, gameID string, fn *repo.CloudFunction, req Request) (*Result, error) {
+	// 函数定义的所有者必须与即将写入 KV/玩家数据的游戏一致；不依赖上层碰巧传对参数。
+	if fn == nil || gameID == "" || fn.GameID != gameID {
+		return nil, errInvocationScope
+	}
 	limits := rt.limits()
-	if err := limits.acquire(); err != nil {
+	if err := limits.acquire(ctx); err != nil {
 		return nil, err
 	}
 	defer limits.release()
@@ -78,16 +88,25 @@ func (rt *Runtime) Execute(ctx context.Context, gameID string, fn *repo.CloudFun
 	// the invocation cannot outlive its budget. vm.Interrupt alone cannot do
 	// this: it only takes effect at the next bytecode boundary, never during
 	// an in-flight DB query or fetch.
-	deadline := time.Now().Add(execTimeout)
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+	ctx, cancel := context.WithTimeoutCause(ctx, execTimeout, errInvocationTimeout)
 	defer cancel()
 
 	vm := goja.New()
 	vm.SetFieldNameMapper(goja.TagFieldNameMapper("json", true))
 	defer limits.watch(vm)()
 
-	timer := time.AfterFunc(execTimeout, func() { vm.Interrupt("execution timed out") })
-	defer timer.Stop()
+	// HTTP 请求取消、定时任务停止、服务器超时均中断同一台 VM。退出前等待
+	// 已启动的回调，确保槽位归还后不再有操作这个 VM 的协程。
+	interrupted := make(chan struct{})
+	stopInterrupt := context.AfterFunc(ctx, func() {
+		vm.Interrupt(context.Cause(ctx))
+		close(interrupted)
+	})
+	defer func() {
+		if !stopInterrupt() {
+			<-interrupted
+		}
+	}()
 
 	logs := []string{}
 	logFn := func(call goja.FunctionCall) goja.Value {
@@ -236,7 +255,7 @@ func (rt *Runtime) Execute(ctx context.Context, gameID string, fn *repo.CloudFun
 		if len(rest) > 0 {
 			opts = rest[0]
 		}
-		res, err := rt.doFetch(allowlist, rawURL, opts, time.Until(deadline))
+		res, err := rt.doFetch(ctx, allowlist, rawURL, opts)
 		if err != nil {
 			throw(err)
 		}
@@ -285,6 +304,9 @@ func (rt *Runtime) Execute(ctx context.Context, gameID string, fn *repo.CloudFun
 	_ = vm.Set("mc", mc)
 
 	value, err := vm.RunScript(fn.Name, fn.Code)
+	if cause := context.Cause(ctx); cause != nil {
+		return nil, cause
+	}
 	if err != nil {
 		var exc *goja.Exception
 		if errors.As(err, &exc) {
@@ -292,7 +314,10 @@ func (rt *Runtime) Execute(ctx context.Context, gameID string, fn *repo.CloudFun
 		}
 		var interrupted *goja.InterruptedError
 		if errors.As(err, &interrupted) {
-			return nil, errors.New("script exceeded the 10s time limit")
+			if cause, ok := interrupted.Value().(error); ok {
+				return nil, cause
+			}
+			return nil, interrupted
 		}
 		return nil, err
 	}

@@ -29,8 +29,18 @@ import (
 // or the last batch of buffered logs is written to a closed pool.
 func New(ctx context.Context, cfg config.Config, st *store.Store, blob storage.Storage) (http.Handler, func(context.Context)) {
 	d := newDeps(ctx, cfg, st, blob)
+	cleanupDone := d.updatesH.StartCleanup(ctx)
 	handler := withCORS(withLogging(d.logs, cfg.LogHTTPAll, routes(d)))
-	return handler, d.logs.Wait
+	return handler, func(shutdownCtx context.Context) {
+		if err := d.hub.Shutdown(shutdownCtx); err != nil {
+			log.Printf("realtime shutdown: %v", err)
+		}
+		select {
+		case <-cleanupDone:
+		case <-shutdownCtx.Done():
+		}
+		d.logs.Wait(shutdownCtx)
+	}
 }
 
 // withCORS lets browser-based mini-games call the API from any origin.

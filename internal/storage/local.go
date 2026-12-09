@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -60,21 +61,60 @@ func (l *Local) Delete(_ context.Context, key string) error {
 	return err
 }
 
-func (l *Local) Put(_ context.Context, key string, body io.Reader, _ int64) error {
+// writeAtomic publishes a whole file by replacing its directory entry only after
+// copying and closing succeeds. Failed PUTs cannot truncate a concurrent reader.
+func (l *Local) writeAtomic(ctx context.Context, key string, body io.Reader, check func(int64) error) error {
 	path := l.path(key)
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(filepath.Dir(path), ".zekumo-upload-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-	if _, err := io.Copy(f, body); err != nil {
-		os.Remove(path)
+	defer os.Remove(f.Name())
+	n, err := io.Copy(f, body)
+	closeErr := f.Close()
+	if err != nil {
 		return err
 	}
-	return f.Close()
+	if closeErr != nil {
+		return closeErr
+	}
+	if err := check(n); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), path)
+}
+
+func (l *Local) Put(ctx context.Context, key string, body io.Reader, size int64) error {
+	return l.writeAtomic(ctx, key, body, func(n int64) error {
+		if size >= 0 && n != size {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	})
+}
+
+func (l *Local) Snapshot(ctx context.Context, source, destination string) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dst := l.path(destination)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return nil, err
+	}
+	// 同一存储根使用硬链接固定已经写完的 inode；后续 PUT 的 rename 不会改变它。
+	if err := os.Link(l.path(source), dst); err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	return os.Open(dst)
 }
 
 // Handler serves the signed upload/download endpoints; mount it at /storage.
@@ -91,25 +131,15 @@ func (l *Local) handlePut(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid or expired signature", http.StatusForbidden)
 		return
 	}
-	path := l.path(key)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		http.Error(w, "storage error", http.StatusInternalServerError)
-		return
-	}
-	f, err := os.Create(path)
+	// MaxBytesReader 会把超出上限作为错误返回。已有文件直到新版本完整落盘才替换。
+	err := l.writeAtomic(r.Context(), key, http.MaxBytesReader(w, r.Body, l.maxSize), func(int64) error { return nil })
 	if err != nil {
-		http.Error(w, "storage error", http.StatusInternalServerError)
-		return
-	}
-	defer f.Close()
-	if _, err := io.Copy(f, io.LimitReader(r.Body, l.maxSize+1)); err != nil {
-		os.Remove(path)
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, "object too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "write failed", http.StatusInternalServerError)
-		return
-	}
-	if fi, _ := f.Stat(); fi != nil && fi.Size() > l.maxSize {
-		os.Remove(path)
-		http.Error(w, "object too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

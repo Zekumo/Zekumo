@@ -8,9 +8,11 @@ import (
 	"path"
 	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
+	"github.com/google/uuid"
 	"zekumo/internal/httpx"
 	"zekumo/internal/repo"
 	"zekumo/internal/storage"
@@ -28,6 +30,9 @@ type Handler struct {
 	Storage         storage.Storage
 	MaxArtifactSize int64
 	Events          Emitter // optional webhook bus
+
+	sealOnce sync.Once
+	seals    chan struct{}
 }
 
 // Emitter publishes platform events; nil disables emission.
@@ -247,22 +252,23 @@ func (h *Handler) CreateArtifact(w http.ResponseWriter, r *http.Request) {
 	art := &repo.Artifact{
 		ReleaseID: rel.ID, Platform: req.Platform, Arch: req.Arch,
 		Filename: req.Filename, Size: req.Size, SHA256: req.SHA256,
-		StorageKey: fmt.Sprintf("releases/%s/%d/%s-%s/%s", rel.GameID, rel.ID, req.Platform, req.Arch, req.Filename),
+		StorageKey: fmt.Sprintf("uploads/releases/%s/%d/%s", rel.GameID, rel.ID, uuid.NewString()),
 	}
-	if err := h.Artifacts.Create(r.Context(), art); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
-		return
-	}
+	// 先签名；签名服务失败时不撤销旧上传。成功入库后才向客户端发出 URL。
 	uploadURL, err := h.Storage.PresignUpload(r.Context(), art.StorageKey)
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
+		httpx.Error(w, http.StatusInternalServerError, "internal", "could not prepare artifact upload")
+		return
+	}
+	if err := h.Artifacts.Create(r.Context(), art); err != nil {
+		writeArtifactError(w, err)
 		return
 	}
 	httpx.JSON(w, http.StatusCreated, map[string]any{"artifact": art, "upload_url": uploadURL})
 }
 
 // CompleteArtifact handles POST .../artifacts/{aid}/complete: verifies the
-// object landed in storage with the declared size, then marks it ready.
+// immutable snapshot against the declared size and SHA-256 before marking it ready.
 func (h *Handler) CompleteArtifact(w http.ResponseWriter, r *http.Request) {
 	rel := h.releaseFromPath(w, r)
 	if rel == nil {
@@ -273,27 +279,124 @@ func (h *Handler) CompleteArtifact(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "bad_id", "invalid artifact id")
 		return
 	}
-	art, err := h.Artifacts.ByID(r.Context(), id)
-	if err != nil || art.ReleaseID != rel.ID {
-		httpx.Error(w, http.StatusNotFound, "not_found", "no such artifact on this release")
+	art, err := h.Artifacts.OnRelease(r.Context(), rel.ID, id)
+	if err != nil {
+		writeArtifactError(w, err)
 		return
 	}
-	size, err := h.Storage.Stat(r.Context(), art.StorageKey)
-	if err != nil {
+	if art.Status == "ready" {
+		httpx.JSON(w, http.StatusOK, art)
+		return
+	}
+	if rel.Status != "draft" {
+		writeArtifactError(w, repo.ErrNotDraft)
+		return
+	}
+	// 摘要验证可能要流读整个大文件。全实例共用有限的槽位，忙时不创建快照和积压协程。
+	release, ok := h.trySeal()
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		httpx.Error(w, http.StatusServiceUnavailable, "artifact_busy", "artifact verification is busy; retry shortly")
+		return
+	}
+	defer release()
+	// 文件复制、大小和 SHA 校验在事务外进行，慢速存储不能占住发布行的锁。
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Minute)
+	defer cancel()
+	size, err := h.Storage.Stat(ctx, art.StorageKey)
+	if errors.Is(err, storage.ErrNotFound) {
 		httpx.Error(w, http.StatusConflict, "not_uploaded", "object not uploaded yet")
 		return
 	}
+	if err != nil {
+		writeArtifactError(w, err)
+		return
+	}
 	if size != art.Size {
-		httpx.Error(w, http.StatusConflict, "size_mismatch",
-			fmt.Sprintf("uploaded size %d does not match declared size %d", size, art.Size))
+		httpx.Error(w, http.StatusConflict, "size_mismatch", "uploaded size differs from its declaration")
 		return
 	}
-	if err := h.Artifacts.MarkReady(r.Context(), id); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
+	sealed := fmt.Sprintf("releases/%s/%d/%s", rel.GameID, rel.ID, uuid.NewString())
+	if err := h.Artifacts.ReserveSnapshot(ctx, sealed); err != nil {
+		writeArtifactError(w, err)
 		return
 	}
-	art.Status = "ready"
-	httpx.JSON(w, http.StatusOK, art)
+	src, err := h.Storage.Snapshot(ctx, art.StorageKey, sealed)
+	if errors.Is(err, storage.ErrNotFound) {
+		httpx.Error(w, http.StatusConflict, "not_uploaded", "object not uploaded yet")
+		return
+	}
+	if err != nil {
+		writeArtifactError(w, err)
+		return
+	}
+	adopted := false
+	defer func() {
+		if !adopted {
+			// 已完成复制但未采用的私有快照没有直传 URL，可提前回收。即使事务确认中断，
+			// 只更新已有待办而不重新创建；已采用的对象不会被误删。
+			reapCtx, done := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer done()
+			_ = h.Artifacts.ExpediteSnapshot(reapCtx, sealed)
+		}
+	}()
+	err = verifySnapshot(ctx, src, art.Size, art.SHA256)
+	closeErr := src.Close()
+	if errors.Is(err, errSnapshotSize) {
+		httpx.Error(w, http.StatusConflict, "size_mismatch", err.Error())
+		return
+	}
+	if errors.Is(err, errSnapshotDigest) {
+		httpx.Error(w, http.StatusConflict, "sha256_mismatch", err.Error())
+		return
+	}
+	if err != nil || closeErr != nil {
+		httpx.Error(w, http.StatusInternalServerError, "internal", "could not verify stored artifact")
+		return
+	}
+	ready, err := h.Artifacts.MarkReady(ctx, art, sealed)
+	if errors.Is(err, repo.ErrNotFound) || errors.Is(err, repo.ErrNotDraft) {
+		// 同一上传的另一个完成请求可能已经成功；只认可原 ID 的已封存记录。
+		existing, readErr := h.Artifacts.OnRelease(ctx, rel.ID, id)
+		if readErr == nil && existing.Status == "ready" {
+			httpx.JSON(w, http.StatusOK, existing)
+			return
+		}
+	}
+	if err != nil {
+		writeArtifactError(w, err)
+		return
+	}
+	adopted = true
+	httpx.JSON(w, http.StatusOK, ready)
+}
+
+const maxConcurrentSeals = 2
+
+func (h *Handler) trySeal() (func(), bool) {
+	h.sealOnce.Do(func() { h.seals = make(chan struct{}, maxConcurrentSeals) })
+	select {
+	case h.seals <- struct{}{}:
+		return func() { <-h.seals }, true
+	default:
+		return nil, false
+	}
+}
+
+// 状态冲突与存储故障分开报告；内部连接/查询详情不进入 API。
+func writeArtifactError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, repo.ErrNotFound):
+		httpx.Error(w, http.StatusNotFound, "not_found", "release or artifact no longer exists")
+	case errors.Is(err, repo.ErrNotDraft):
+		httpx.Error(w, http.StatusConflict, "not_draft", err.Error())
+	case errors.Is(err, repo.ErrNoArtifacts):
+		httpx.Error(w, http.StatusConflict, "no_artifacts", err.Error())
+	case errors.Is(err, repo.ErrPendingArtifacts):
+		httpx.Error(w, http.StatusConflict, "pending_artifacts", err.Error())
+	default:
+		httpx.Error(w, http.StatusInternalServerError, "internal", "artifact operation failed")
+	}
 }
 
 // ListArtifacts handles GET /admin/api/games/{id}/releases/{version}/artifacts.
@@ -316,20 +419,11 @@ func (h *Handler) Publish(w http.ResponseWriter, r *http.Request) {
 	if rel == nil {
 		return
 	}
-	ready, err := h.Artifacts.CountReady(r.Context(), rel.ID)
+	rel, err := h.Releases.Publish(r.Context(), rel.ID)
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
+		writeArtifactError(w, err)
 		return
 	}
-	if ready == 0 {
-		httpx.Error(w, http.StatusConflict, "no_artifacts", "release has no ready artifacts")
-		return
-	}
-	if err := h.Releases.SetStatus(r.Context(), rel.ID, []string{"draft"}, "published"); err != nil {
-		httpx.Error(w, http.StatusConflict, "not_draft", "only draft releases can be published")
-		return
-	}
-	rel.Status = "published"
 	if h.Events != nil {
 		h.Events.Emit(rel.GameID, "release.published", map[string]any{
 			"version": rel.Version, "channel": rel.Channel, "mandatory": rel.Mandatory,
@@ -369,7 +463,7 @@ func (h *Handler) Revoke(w http.ResponseWriter, r *http.Request) {
 	if rel == nil {
 		return
 	}
-	if err := h.Releases.SetStatus(r.Context(), rel.ID, []string{"published", "deprecated"}, "revoked"); err != nil {
+	if err := h.Releases.Revoke(r.Context(), rel.ID); err != nil {
 		httpx.Error(w, http.StatusConflict, "not_published", "only published or deprecated releases can be revoked")
 		return
 	}
@@ -378,19 +472,15 @@ func (h *Handler) Revoke(w http.ResponseWriter, r *http.Request) {
 }
 
 // DeleteRelease handles DELETE .../releases/{version} — drafts only; storage
-// objects are cleaned up best-effort.
+// cleanup is queued in the same transaction by the artifacts delete trigger.
 func (h *Handler) DeleteRelease(w http.ResponseWriter, r *http.Request) {
 	rel := h.releaseFromPath(w, r)
 	if rel == nil {
 		return
 	}
-	artifacts, _ := h.Artifacts.ByRelease(r.Context(), rel.ID)
 	if err := h.Releases.DeleteDraft(r.Context(), rel.ID); err != nil {
 		httpx.Error(w, http.StatusConflict, "not_draft", "only draft releases can be deleted")
 		return
-	}
-	for _, a := range artifacts {
-		_ = h.Storage.Delete(r.Context(), a.StorageKey)
 	}
 	httpx.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }

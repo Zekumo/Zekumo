@@ -1,6 +1,7 @@
 package funcs
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -70,10 +71,8 @@ type fetchResult struct {
 	JSON   any    `json:"json"`
 }
 
-// doFetch performs one outbound request under the game's allowlist. budget
-// caps how long it may take, so a slow endpoint cannot stretch the
-// invocation past its deadline.
-func (rt *Runtime) doFetch(allowlist, rawURL string, opts fetchOptions, budget time.Duration) (*fetchResult, error) {
+// 每次请求保留自身的短超时，同时继承整次调用的提前取消和截止时间。
+func (rt *Runtime) doFetch(ctx context.Context, allowlist, rawURL string, opts fetchOptions) (*fetchResult, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, errors.New("invalid URL")
@@ -81,8 +80,8 @@ func (rt *Runtime) doFetch(allowlist, rawURL string, opts fetchOptions, budget t
 	if err := checkTarget(allowlist, u); err != nil {
 		return nil, err
 	}
-	if budget <= 0 {
-		return nil, errors.New("time budget for outbound requests exhausted")
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	method := strings.ToUpper(opts.Method)
 	if method == "" {
@@ -92,7 +91,7 @@ func (rt *Runtime) doFetch(allowlist, rawURL string, opts fetchOptions, budget t
 	if opts.Body != "" {
 		body = strings.NewReader(opts.Body)
 	}
-	req, err := http.NewRequest(method, rawURL, body)
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
 	if err != nil {
 		return nil, err
 	}
@@ -101,7 +100,7 @@ func (rt *Runtime) doFetch(allowlist, rawURL string, opts fetchOptions, budget t
 	}
 	req.Header.Set("User-Agent", "Zekumo-Function/1.0")
 
-	client := netsafe.Client(min(fetchTimeout, budget), rt.AllowPrivateHTTP,
+	client := netsafe.Client(fetchTimeout, rt.AllowPrivateHTTP,
 		func(next *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return errors.New("too many redirects")
