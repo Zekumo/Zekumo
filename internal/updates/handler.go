@@ -133,24 +133,14 @@ func (h *Handler) PublicReleases(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	releases, err := h.Releases.ListByGame(r.Context(), game.ID, true)
-	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
-		return
-	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"releases": releases})
+	h.serveReleaseHistory(w, r, game.ID, true)
 }
 
 // --- Admin API (admin token; game addressed by console id) ---
 
 // ListReleases handles GET /admin/api/games/{id}/releases.
 func (h *Handler) ListReleases(w http.ResponseWriter, r *http.Request) {
-	releases, err := h.Releases.ListByGame(r.Context(), r.PathValue("id"), false)
-	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "internal", err.Error())
-		return
-	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"releases": releases})
+	h.serveReleaseHistory(w, r, r.PathValue("id"), false)
 }
 
 // CreateRelease handles POST /admin/api/games/{id}/releases.

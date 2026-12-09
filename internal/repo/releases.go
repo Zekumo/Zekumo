@@ -56,14 +56,55 @@ func (r Releases) Published(ctx context.Context, gameID, channel string) ([]Rele
 		gameID, channel)
 }
 
+const publicReleaseHistory = ` AND status IN ('published', 'deprecated')`
+
 // ListByGame returns every release of a game; with publicOnly only
 // published/deprecated ones (what end users may see).
 func (r Releases) ListByGame(ctx context.Context, gameID string, publicOnly bool) ([]Release, error) {
 	q := `SELECT ` + releaseCols + ` FROM releases WHERE game_id = $1`
 	if publicOnly {
-		q += ` AND status IN ('published', 'deprecated')`
+		q += publicReleaseHistory
 	}
 	return r.list(ctx, q+` ORDER BY id DESC`, gameID)
+}
+
+const MaxReleaseHistoryPage = 100
+
+var ErrInvalidReleaseHistoryPage = errors.New("invalid release history page")
+
+type ReleaseHistoryPage struct {
+	Releases     []Release
+	NextBeforeID int64
+}
+
+// ListHistoryPage uses the same newest-first order and visibility as the full
+// history. The exclusive cursor survives new releases and removed old rows.
+func (r Releases) ListHistoryPage(ctx context.Context, gameID string, publicOnly bool, limit int, beforeID int64) (ReleaseHistoryPage, error) {
+	if limit < 1 || limit > MaxReleaseHistoryPage || beforeID < 0 {
+		return ReleaseHistoryPage{}, ErrInvalidReleaseHistoryPage
+	}
+	q := `SELECT ` + releaseCols + ` FROM releases WHERE game_id=$1`
+	if publicOnly {
+		q += publicReleaseHistory
+	}
+	// Fetch one probe row without an extra COUNT. The next cursor is the
+	// last row delivered, so the probe is the first candidate on the next page.
+	var rs []Release
+	var err error
+	if beforeID == 0 {
+		rs, err = r.list(ctx, q+` ORDER BY id DESC LIMIT $2`, gameID, limit+1)
+	} else {
+		rs, err = r.list(ctx, q+` AND id<$2 ORDER BY id DESC LIMIT $3`, gameID, beforeID, limit+1)
+	}
+	if err != nil {
+		return ReleaseHistoryPage{}, err
+	}
+	page := ReleaseHistoryPage{Releases: rs}
+	if len(rs) > limit {
+		page.Releases = rs[:limit]
+		page.NextBeforeID = page.Releases[limit-1].ID
+	}
+	return page, nil
 }
 
 func (r Releases) list(ctx context.Context, query string, args ...any) ([]Release, error) {

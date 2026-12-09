@@ -273,7 +273,7 @@ curl -X PUT "$BASE$PATH_" -H "X-Zekumo-App-Id: $APP_ID" -H "X-Zekumo-Timestamp: 
 
 ```
 GET /v1/apps/{app_id}/updates/check?version=1.0.0&platform=windows&arch=amd64&channel=stable&device_id=xxx
-GET /v1/apps/{app_id}/releases              已发布版本历史
+GET /v1/apps/{app_id}/releases              已发布版本历史（可选游标分页）
 ```
 
 有更新时返回:
@@ -292,6 +292,8 @@ GET /v1/apps/{app_id}/releases              已发布版本历史
 - `device_id` 用于灰度:版本可按百分比放量,同一设备命中结果稳定。
 - `mandatory: true` 表示强制更新(版本标记了强制,或客户端低于 `min_supported_version`)。
 - 下载后**务必校验 sha256** 再安装。
+
+发布历史按 release ID 从新到旧。公开历史和控制台列表均可添加 `?limit=50` 分页（页长 1～100）。响应若带字符串 `next_before_id`，把原值作为下次的 `before_id` 传入；未返回该字段就是最后一页。只有游标而未指定页长时用 50。中途发布的新版本在重新打开首页时出现，不会重复进已翻过的页面；续页不是数据库快照。没有这两个参数时，继续返回原来的完整 `{"releases":[...]}`，不强制旧客户端分页。
 - 下架(revoke)某版本后,检查接口自动回退到上一个已发布版本。
 
 ## 通行证 SSO(`/sso`)
@@ -592,7 +594,7 @@ GET  /admin/api/games/{id}/exports?limit=&offset=   导出历史
 以下接口中版本默认在 `stable` 渠道,其他渠道加 `?channel=beta`:
 
 ```
-GET    /admin/api/games/{id}/releases                    全部版本
+GET    /admin/api/games/{id}/releases                    全部版本（可选游标分页）
 POST   /admin/api/games/{id}/releases                    {"version","channel"?,"changelog"?,"mandatory"?,"min_supported_version"?}
 DELETE /admin/api/games/{id}/releases/{version}          删除草稿
 POST   /admin/api/games/{id}/releases/{version}/artifacts    {"platform","arch"?,"filename","size","sha256"}
